@@ -78,6 +78,9 @@ type Config struct {
 	// CompactionInterval is an interval of requesting compaction from apiserver.
 	// If the value is 0, no compaction will be issued.
 	CompactionInterval time.Duration
+	// CompactionPerResource gives each store its own compactor and sends the
+	// store's GroupResource as resourcekind metadata on every etcd RPC.
+	CompactionPerResource bool
 	// CountMetricPollPeriod specifies how often should count metric be updated
 	CountMetricPollPeriod time.Duration
 	// DBMetricPollInterval specifies how often should storage backend metric be updated.
