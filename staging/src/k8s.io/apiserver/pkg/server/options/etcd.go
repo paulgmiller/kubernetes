@@ -210,6 +210,9 @@ func (s *EtcdOptions) AddFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&s.StorageConfig.CompactionInterval, "etcd-compaction-interval", s.StorageConfig.CompactionInterval,
 		"The interval of compaction requests. If 0, the compaction request from apiserver is disabled.")
 
+	fs.BoolVar(&s.StorageConfig.CompactionPerResource, "etcd-compaction-per-resource", s.StorageConfig.CompactionPerResource,
+		"Run a dedicated compactor for each resource storage client and send its group-qualified resource name (e.g. deployments.apps) as resourcekind gRPC metadata on every call.")
+
 	fs.DurationVar(&s.StorageConfig.CountMetricPollPeriod, "etcd-count-metric-poll-period", s.StorageConfig.CountMetricPollPeriod, ""+
 		"Frequency of polling etcd for number of resources per type. 0 disables the metric collection.")
 

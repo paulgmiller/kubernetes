@@ -56,6 +56,7 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/metrics/legacyregistry"
 	tracing "k8s.io/component-base/tracing"
+	"k8s.io/utils/clock"
 )
 
 const (
@@ -225,7 +226,7 @@ func newETCD3Check(c storagebackend.Config, timeout time.Duration, stopCh <-chan
 }
 
 func newETCD3ProberMonitor(c storagebackend.Config) (*etcd3ProberMonitor, error) {
-	client, err := newETCD3Client(c.Transport)
+	client, err := newETCD3Client(c.Transport, "")
 	if err != nil {
 		return nil, err
 	}
@@ -284,7 +285,17 @@ func (t *etcd3ProberMonitor) Monitor(ctx context.Context) (metrics.StorageMetric
 	}, nil
 }
 
-var newETCD3Client = func(c storagebackend.TransportConfig) (*kubernetes.Client, error) {
+// resourceKindMetadata attaches a fixed resource identity to unary and streaming RPCs,
+// including requests initiated by the etcd client with its own context.
+type resourceKindMetadata map[string]string
+
+func (r resourceKindMetadata) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	return r, nil
+}
+
+func (resourceKindMetadata) RequireTransportSecurity() bool { return false }
+
+var newETCD3Client = func(c storagebackend.TransportConfig, resourceKind string) (*kubernetes.Client, error) {
 	tlsInfo := transport.TLSInfo{
 		CertFile:      c.CertFile,
 		KeyFile:       c.KeyFile,
@@ -315,6 +326,9 @@ var newETCD3Client = func(c storagebackend.TransportConfig) (*kubernetes.Client,
 		// which seems to be what we want as the metrics will be collected on each attempt (retry)
 		grpc.WithChainUnaryInterceptor(grpcpromClientMetrics.UnaryClientInterceptor()),
 		grpc.WithChainStreamInterceptor(grpcpromClientMetrics.StreamClientInterceptor()),
+	}
+	if resourceKind != "" {
+		dialOptions = append(dialOptions, grpc.WithPerRPCCredentials(resourceKindMetadata{"resourcekind": resourceKind}))
 	}
 	tracingOpts := []otelgrpc.Option{
 		otelgrpc.WithMessageEvents(otelgrpc.ReceivedEvents, otelgrpc.SentEvents),
@@ -356,6 +370,7 @@ var newETCD3Client = func(c storagebackend.TransportConfig) (*kubernetes.Client,
 	}
 
 	if err := blockUntilReady(dialTimeout, kClient); err != nil {
+		_ = kClient.Close()
 		return nil, err
 	}
 
@@ -402,6 +417,20 @@ var (
 	compactors   = map[string]*runningCompactor{}
 )
 
+// A dedicated compactor must use the store's client so its coordination key,
+// watch, and compaction requests all carry the same resource identity.
+func startCompactor(c storagebackend.Config, client *clientv3.Client) (etcd3.Compactor, func(), error) {
+	if c.CompactionInterval == 0 {
+		return nil, func() {}, nil
+	}
+	if c.CompactionPerResource {
+		compactor := etcd3.NewCompactor(client, c.CompactionInterval, clock.RealClock{}, nil)
+		return compactor, compactor.Stop, nil
+	}
+
+	return startCompactorOnce(c.Transport, c.CompactionInterval)
+}
+
 // startCompactorOnce start one compactor per transport. If the interval get smaller on repeated calls, the
 // compactor is replaced. A destroy func is returned. If all destroy funcs with the same transport are called,
 // the compactor is stopped.
@@ -409,13 +438,9 @@ func startCompactorOnce(c storagebackend.TransportConfig, interval time.Duration
 	compactorsMu.Lock()
 	defer compactorsMu.Unlock()
 
-	if interval == 0 {
-		// short circuit, if the compaction request from apiserver is disabled
-		return nil, func() {}, nil
-	}
 	key := fmt.Sprintf("%v", c) // gives: {[server1 server2] keyFile certFile caFile}
 	if compactor, foundBefore := compactors[key]; !foundBefore || compactor.interval > interval {
-		client, err := newETCD3Client(c)
+		client, err := newETCD3Client(c, "")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -454,19 +479,23 @@ func startCompactorOnce(c storagebackend.TransportConfig, interval time.Duration
 }
 
 func newETCD3Storage(c storagebackend.ConfigForResource, newFunc, newListFunc func() runtime.Object, reverseKeyFunc storage.ReverseKeyFunc, resourcePrefix string) (storage.Interface, DestroyFunc, error) {
-	compactor, stopCompactor, err := startCompactorOnce(c.Transport, c.CompactionInterval)
-	if err != nil {
-		return nil, nil, err
+	var resourceKind string
+	if c.CompactionPerResource {
+		resourceKind = c.GroupResource.String()
 	}
-
-	client, err := newETCD3Client(c.Transport)
+	client, err := newETCD3Client(c.Transport, resourceKind)
 	if err != nil {
-		stopCompactor()
 		return nil, nil, err
 	}
 
 	// decorate the KV instance so we can track etcd latency per request.
 	client.KV = etcd3.NewETCDLatencyTracker(client.KV)
+
+	compactor, stopCompactor, err := startCompactor(c.Config, client.Client)
+	if err != nil {
+		_ = client.Close()
+		return nil, nil, err
+	}
 
 	transformer := c.Transformer
 	if transformer == nil {
